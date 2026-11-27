@@ -1,198 +1,427 @@
-#!/bin/bash
-# chmod a+x /where/i/saved/it/upgradeNode.sh
-# Install/Upgrade NVM, NodeJS, NPM, and PM2 on Linux
+#!/usr/bin/env bash
+
+#
+# upgrade-node.sh
+#
+# Ubuntu 24.04 + NVM + Node + NPM + PM2
+#
+
 set -Eeuo pipefail
-trap 'echo "Error on line $LINENO. Exiting."; exit 1' ERR
 
-# Configurable Node version
-NODE_VERSION="22"
+trap 'echo ""; echo "ERROR on line $LINENO"; echo "FAILED COMMAND: $BASH_COMMAND"; exit 1' ERR
 
-### FUNCTIONS ###
+########################################
+# CONFIG
+########################################
 
-update_system() {
-  echo "Updating system packages..."
-  sudo apt update && sudo apt upgrade -y
-  sudo apt autoremove -y && sudo apt autoclean
+NODE_VERSION="24"
+
+########################################
+# REQUIREMENTS
+########################################
+
+command -v jq >/dev/null 2>&1 || {
+    echo "jq is required but not installed."
+    echo "Install with:"
+    echo "  sudo apt install jq"
+    exit 1
 }
+
+########################################
+# LOGGING
+########################################
+
+log() {
+    echo
+    echo "============================================================"
+    echo "$1"
+    echo "============================================================"
+}
+
+########################################
+# LOAD NVM
+########################################
+
+load_nvm() {
+
+    export NVM_DIR="$HOME/.nvm"
+
+    if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+        # shellcheck disable=SC1091
+        source "$NVM_DIR/nvm.sh"
+    fi
+
+    if [[ -s "$NVM_DIR/bash_completion" ]]; then
+        # shellcheck disable=SC1091
+        source "$NVM_DIR/bash_completion"
+    fi
+}
+
+########################################
+# BUILD PM2 REBUILD SCRIPT
+########################################
+
+build_pm2_rebuild_script() {
+
+    if ! command -v pm2 >/dev/null 2>&1; then
+        log "PM2 not installed - skipping process export"
+        return
+    fi
+
+    log "Creating PM2 rebuild script"
+
+    local rebuild_script="$HOME/pm2-rebuild.sh"
+    local pm2_json="/tmp/pm2-jlist.json"
+
+    pm2 jlist > "$pm2_json"
+
+    if ! jq empty "$pm2_json" >/dev/null 2>&1; then
+        echo
+        echo "ERROR: PM2 did not return valid JSON."
+        echo "Contents of $pm2_json:"
+        cat "$pm2_json"
+        exit 1
+    fi
+
+    cat > "$rebuild_script" << 'EOF'
+#!/usr/bin/env bash
+
+set -Eeuo pipefail
+
+export NVM_DIR="$HOME/.nvm"
+
+if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "$NVM_DIR/nvm.sh"
+fi
+
+nvm use 24 >/dev/null
+
+hash -r
+
+echo "Using Node:"
+which node
+
+echo "Node Version:"
+node -v
+
+EOF
+
+    jq -c '.[]' "$pm2_json" | while read -r proc
+    do
+
+        name=$(jq -r '.name' <<< "$proc")
+
+        script=$(jq -r '.pm2_env.pm_exec_path' <<< "$proc")
+
+        args=$(jq -r '
+            .pm2_env.args
+            | if . == null then ""
+              elif type=="array" then join(" ")
+              else .
+              end
+        ' <<< "$proc")
+
+        printf 'pm2 start "%s" --name "%s" -- %s\n' \
+            "$script" \
+            "$name" \
+            "$args" >> "$rebuild_script"
+
+    done
+
+    cat >> "$rebuild_script" << 'EOF'
+
+pm2 save --force
+
+EOF
+
+    chmod +x "$rebuild_script"
+
+    echo
+    echo "Created rebuild script:"
+    echo "  $rebuild_script"
+}
+
+########################################
+# PM2 BACKUP
+########################################
 
 backup_pm2() {
-  if command -v pm2 &> /dev/null && pm2 list &> /dev/null; then
-    echo "Backing up existing PM2 process list..."
+
+    if ! command -v pm2 >/dev/null 2>&1; then
+        log "PM2 not installed yet"
+        return
+    fi
+
+    log "Saving PM2 configuration"
+
     pm2 save
 
-    # Create a timestamped backup of the dump file
+    local ts
+    ts=$(date +%Y%m%d_%H%M%S)
+
     if [[ -f "$HOME/.pm2/dump.pm2" ]]; then
-      cp "$HOME/.pm2/dump.pm2" "$HOME/.pm2/dump.pm2.backup.$(date +%Y%m%d_%H%M%S)"
-      echo "Created backup: $HOME/.pm2/dump.pm2.backup.$(date +%Y%m%d_%H%M%S)"
+
+        cp \
+            "$HOME/.pm2/dump.pm2" \
+            "$HOME/.pm2/dump.pm2.backup.${ts}"
+
+        echo "Backup saved:"
+        echo "$HOME/.pm2/dump.pm2.backup.${ts}"
+
     fi
 
-    echo "Stopping PM2 daemon..."
-    pm2 kill
-  else
-    echo "No existing PM2 processes found."
-  fi
+    log "Stopping PM2"
 
-  # Ensure the dump file exists for later restoration
-  if [[ -f "$HOME/.pm2/dump.pm2" ]]; then
-    echo "PM2 dump file preserved at $HOME/.pm2/dump.pm2"
-  fi
+    pm2 kill || true
 }
 
-cleanup_old_nvm() {
-  local SHELL_RC=""
+########################################
+# UPDATE NVM
+########################################
 
-  if [[ -f "$HOME/.bashrc" ]]; then
-    SHELL_RC="$HOME/.bashrc"
-  elif [[ -f "$HOME/.zshrc" ]]; then
-    SHELL_RC="$HOME/.zshrc"
-  fi
+install_nvm() {
 
-  if [[ -n "$SHELL_RC" ]] && grep -q 'NVM_DIR' "$SHELL_RC"; then
-    echo "Removing old NVM configuration from $SHELL_RC..."
-    cp "$SHELL_RC" "${SHELL_RC}.backup.$(date +%Y%m%d_%H%M%S)"
+    log "Installing / Updating NVM"
 
-    # Remove NVM lines
-    grep -v 'NVM_DIR\|nvm\.sh\|bash_completion.*nvm\|# NVM' "$SHELL_RC" > "${SHELL_RC}.tmp"
-    mv "${SHELL_RC}.tmp" "$SHELL_RC"
-  fi
+    curl -fsSL \
+        https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh \
+        | bash
+
+    load_nvm
+
+    echo "NVM Version: $(nvm --version)"
 }
 
-install_nvm_node() {
-  # Clean up old NVM directory
-  if [[ -d "$HOME/.nvm" ]]; then
-    echo "Existing NVM installation found at $HOME/.nvm - removing it..."
-    rm -rf "$HOME/.nvm"
-  fi
+########################################
+# INSTALL NODE
+########################################
 
-  # Clean up old NVM references in shell config BEFORE installing
-  cleanup_old_nvm
+install_node() {
 
-  echo "Installing NVM..."
-  curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/master/install.sh | bash
+    log "Installing latest Node ${NODE_VERSION}.x"
 
-  # Now source the FRESH NVM that was just installed
-  export NVM_DIR="$HOME/.nvm"
-  # shellcheck disable=SC1091
-  [[ -s "$NVM_DIR/nvm.sh" ]] && source "$NVM_DIR/nvm.sh"
-  [[ -s "$NVM_DIR/bash_completion" ]] && source "$NVM_DIR/bash_completion"
+    nvm install "${NODE_VERSION}" --latest-npm
 
-  echo "Installing Node.js v$NODE_VERSION..."
-  nvm install "$NODE_VERSION"
-  nvm alias default "$NODE_VERSION"
-  nvm use "$NODE_VERSION"
+    nvm alias default "${NODE_VERSION}"
 
-  # Reinstall global packages from previous version if upgrading
-  if nvm ls | grep -q "v[0-9]"; then
-    echo "Reinstalling global packages from previous Node version..."
-    nvm reinstall-packages default || true
-  fi
+    nvm use "${NODE_VERSION}"
 
-  echo "Using Node version: $(node -v)"
-  echo "Using NPM version: $(npm -v)"
+    npm install -g npm@latest
+
+    hash -r
+
+    echo "Node Version: $(node -v)"
+    echo "NPM Version : $(npm -v)"
 }
+
+########################################
+# INSTALL PM2
+########################################
 
 install_pm2() {
-  # Force remove old PM2 startup configuration
-  if command -v pm2 &> /dev/null; then
-    echo "Removing old PM2 startup configuration..."
-    pm2 unstartup systemd -u "$USER" --hp "$HOME" 2>/dev/null || true
-    sudo systemctl disable pm2-$(whoami) 2>/dev/null || true
-    sudo rm -f /etc/systemd/system/pm2-$(whoami).service 2>/dev/null || true
+
+    log "Installing latest PM2"
+
+    npm install -g pm2@latest
+
+    hash -r
+
+    echo
+    echo "Node Binary:"
+    which node
+
+    echo
+    echo "PM2 Binary:"
+    which pm2
+
+    echo
+    echo "PM2 Version:"
+    pm2 -v
+}
+
+########################################
+# PM2 SYSTEMD
+########################################
+
+rebuild_pm2_service() {
+
+    local service_name="pm2-${USER}.service"
+
+    log "Rebuilding PM2 systemd service"
+
+    pm2 unstartup systemd \
+        -u "$USER" \
+        --hp "$HOME" \
+        >/dev/null 2>&1 || true
+
     sudo systemctl daemon-reload
-  fi
 
-  echo "Installing PM2 for Node $(node -v)..."
-  npm install pm2@latest -g
+    local startup_cmd
 
-  # Verify PM2 is accessible
-  if ! command -v pm2 &> /dev/null; then
-    echo "PM2 installation failed"
-    exit 1
-  fi
+    startup_cmd=$(
+        pm2 startup systemd \
+            -u "$USER" \
+            --hp "$HOME" \
+            2>&1 |
+        grep "sudo env" |
+        tail -1 ||
+        true
+    )
 
-  echo "Configuring PM2 startup..."
+    if [[ -z "$startup_cmd" ]]; then
 
-  # Capture the startup command from pm2's output (allow grep to fail)
-  STARTUP_CMD=$(pm2 startup 2>&1 | grep "sudo env" | tail -n 1 || true)
+        echo
+        echo "ERROR: Unable to determine PM2 startup command."
+        echo
 
-  if [ -n "$STARTUP_CMD" ]; then
-    echo "Executing: $STARTUP_CMD"
-    eval "$STARTUP_CMD"
-  else
-    echo "Warning: Could not parse PM2 startup command"
-    echo "PM2 startup output:"
-    pm2 startup
-    echo ""
-    echo "You may need to run the startup command manually"
-  fi
+        pm2 startup systemd \
+            -u "$USER" \
+            --hp "$HOME" || true
 
-  pm2 save --force
-  pm2 update
-}
-
-restore_pm2() {
-  if [[ -f "$HOME/.pm2/dump.pm2" ]]; then
-    echo "Restoring PM2 processes..."
-    pm2 resurrect
-    # Verify processes were restored
-    echo ""
-    echo "Current PM2 processes:"
-    pm2 list
-
-    # Save the configuration with the new PM2/Node setup
-    pm2 save --force
-
-    echo "PM2 processes restored and saved"
-  else
-    echo "No PM2 dump file found to restore."
-  fi
-}
-
-add_nvm_to_shell() {
-  # This function now just verifies NVM was added by the installer
-  local SHELL_RC=""
-
-  if [[ -f "$HOME/.bashrc" ]]; then
-    SHELL_RC="$HOME/.bashrc"
-  elif [[ -f "$HOME/.zshrc" ]]; then
-    SHELL_RC="$HOME/.zshrc"
-  fi
-
-  if [[ -n "$SHELL_RC" ]]; then
-    # NVM install script should have already added this, but verify
-    if ! grep -q 'NVM_DIR' "$SHELL_RC"; then
-      echo "Adding NVM to $SHELL_RC..."
-      cat >> "$SHELL_RC" << 'EOF'
-
-# NVM
-export NVM_DIR="$HOME/.nvm"
-[ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-[ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
-EOF
-    else
-      echo "NVM already configured in $SHELL_RC"
+        exit 1
     fi
 
-    # Source the shell config to make NVM available immediately
-    echo "Reloading shell configuration..."
-    # shellcheck disable=SC1090
-    source "$SHELL_RC"
-  fi
+    echo
+    echo "Executing PM2 startup command:"
+    echo "$startup_cmd"
+    echo
+
+    eval "$startup_cmd"
+
+    sudo systemctl daemon-reload
+
+    if systemctl list-unit-files --type=service | grep -q "^${service_name}"; then
+
+        echo
+        echo "PM2 service ready:"
+        echo "  ${service_name}"
+
+    else
+
+        echo
+        echo "ERROR: PM2 service was not created."
+
+        exit 1
+    fi
 }
 
-### MAIN EXECUTION ###
+########################################
+# RECREATE PM2 APPLICATIONS
+########################################
 
-update_system
+recreate_pm2_processes() {
+
+    local rebuild_script="$HOME/pm2-rebuild.sh"
+
+    if [[ ! -f "$rebuild_script" ]]; then
+        echo
+        echo "No rebuild script found."
+        echo "Skipping PM2 recreation."
+        return
+    fi
+
+    log "Deleting existing PM2 definitions"
+
+    pm2 delete all || true
+
+    log "Recreating PM2 processes"
+
+    bash "$rebuild_script"
+
+    sleep 10
+
+    log "Updating PM2 daemon"
+
+    pm2 update
+
+    pm2 save --force
+
+    pm2 list
+
+    local process_count
+
+    process_count=$(pm2 jlist | jq length)
+
+    if [[ "$process_count" -eq 0 ]]; then
+        echo "ERROR: No PM2 processes recreated."
+        exit 1
+    fi
+
+    echo
+    echo "$process_count PM2 processes recreated."
+}
+
+########################################
+# VERIFY
+########################################
+
+verify_installation() {
+
+    log "Verification"
+
+    load_nvm
+
+    echo "NVM  : $(nvm --version)"
+    echo "Node : $(node -v)"
+    echo "NPM  : $(npm -v)"
+    echo "PM2  : $(pm2 -v)"
+
+    echo
+    echo "Node Path:"
+    which node
+
+    echo
+    echo "PM2 Path:"
+    which pm2
+
+    echo
+    echo "PM2 Applications:"
+    pm2 list
+
+    echo
+    echo "PM2 Daemon Version Check:"
+    pm2 update
+
+    echo
+    echo "Systemd Service:"
+    sudo systemctl status "pm2-${USER}" \
+        --no-pager \
+        --lines=10 || true
+}
+
+########################################
+# MAIN
+########################################
+
+log "Starting Upgrade"
+
+build_pm2_rebuild_script
+
 backup_pm2
-install_nvm_node
-install_pm2
-restore_pm2
-add_nvm_to_shell
 
-echo -e "\nUpgrade complete!"
-echo "NVM:  $(nvm --version)"
-echo "Node: $(node -v)"
-echo "NPM:  $(npm -v)"
-echo "PM2:  $(pm2 -v)"
-echo ""
-echo "Note: NVM, Node, and PM2 are now available in this session and will persist in new shells"
+install_nvm
+
+install_node
+
+install_pm2
+
+rebuild_pm2_service
+
+recreate_pm2_processes
+
+sudo systemctl restart "pm2-${USER}" || true
+
+verify_installation
+
+log "Upgrade Complete"
+
+echo
+echo "Recommended Checks"
+echo "------------------"
+echo "pm2 list"
+echo "pm2 logs"
+echo "pm2 update"
+echo "systemctl status pm2-${USER}"
+echo
+echo "Node runtime upgrade completed successfully."
