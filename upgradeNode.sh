@@ -83,19 +83,19 @@ build_pm2_rebuild_script() {
         exit 1
     fi
 
-    cat > "$rebuild_script" << 'EOF'
+        cat > "$rebuild_script" << EOF
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
 
-export NVM_DIR="$HOME/.nvm"
+export NVM_DIR="\$HOME/.nvm"
 
-if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+if [[ -s "\$NVM_DIR/nvm.sh" ]]; then
     # shellcheck disable=SC1091
-    source "$NVM_DIR/nvm.sh"
+    source "\$NVM_DIR/nvm.sh"
 fi
 
-nvm use 24 >/dev/null
+nvm use "${NODE_VERSION}" >/dev/null
 
 hash -r
 
@@ -106,6 +106,7 @@ echo "Node Version:"
 node -v
 
 EOF
+
 
     jq -c '.[]' "$pm2_json" | while read -r proc
     do
@@ -333,8 +334,6 @@ recreate_pm2_processes() {
 
     log "Updating PM2 daemon"
 
-    pm2 update
-
     pm2 save --force
 
     pm2 list
@@ -381,7 +380,7 @@ verify_installation() {
 
     echo
     echo "PM2 Daemon Version Check:"
-    pm2 update
+    pm2 -v
 
     echo
     echo "Systemd Service:"
@@ -395,6 +394,8 @@ verify_installation() {
 ########################################
 
 log "Starting Upgrade"
+
+load_nvm
 
 build_pm2_rebuild_script
 
@@ -410,6 +411,8 @@ rebuild_pm2_service
 
 recreate_pm2_processes
 
+pm2 kill
+
 sudo systemctl restart "pm2-${USER}" || true
 
 verify_installation
@@ -421,7 +424,8 @@ echo "Recommended Checks"
 echo "------------------"
 echo "pm2 list"
 echo "pm2 logs"
-echo "pm2 update"
 echo "systemctl status pm2-${USER}"
 echo
 echo "Node runtime upgrade completed successfully."
+echo "Reloading shell environment..."
+exec bash
