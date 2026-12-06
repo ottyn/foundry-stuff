@@ -352,6 +352,39 @@ recreate_pm2_processes() {
 }
 
 ########################################
+# CLEANUP OLD NODE VERSIONS
+########################################
+
+cleanup_old_node_versions() {
+
+    log "Cleaning up old Node versions"
+
+    local current_node
+    current_node=$(node -v)
+
+    echo "Keeping active Node version  : $current_node"
+    if [[ -n "$PREVIOUS_NODE" && "$PREVIOUS_NODE" != "$current_node" ]]; then
+        echo "Keeping fallback Node version: $PREVIOUS_NODE"
+    fi
+
+    if [[ -d "$NVM_DIR/versions/node" ]]; then
+        for dir in "$NVM_DIR/versions/node"/*; do
+            [[ -d "$dir" ]] || continue
+            local ver
+            ver=$(basename "$dir")
+
+            if [[ "$ver" != "$current_node" && "$ver" != "$PREVIOUS_NODE" ]]; then
+                echo "Uninstalling older Node version: $ver"
+                nvm uninstall "$ver"
+            fi
+        done
+    fi
+
+    # Clear NVM's download cache to free additional disk space
+    nvm cache clear || true
+}
+
+########################################
 # VERIFY
 ########################################
 
@@ -397,6 +430,8 @@ log "Starting Upgrade"
 
 load_nvm
 
+PREVIOUS_NODE=$(node -v 2>/dev/null || echo "")
+
 build_pm2_rebuild_script
 
 backup_pm2
@@ -414,6 +449,8 @@ recreate_pm2_processes
 pm2 kill
 
 sudo systemctl restart "pm2-${USER}" || true
+
+cleanup_old_node_versions
 
 verify_installation
 
